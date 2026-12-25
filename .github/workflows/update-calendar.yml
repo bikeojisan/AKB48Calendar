@@ -28,8 +28,7 @@ jobs:
 
       - name: Install packages
         run: |
-          pip install playwright icalendar
-          python -m playwright install --with-deps chromium
+          pip install icalendar
 
       - name: Create calendar
         run: |

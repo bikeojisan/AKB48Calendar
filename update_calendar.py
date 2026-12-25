@@ -1,10 +1,14 @@
 import re
 import hashlib
+import os
+import json
+import http.cookiejar
+from urllib.parse import urlencode, unquote
+from urllib.request import Request, build_opener, HTTPCookieProcessor
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from icalendar import Calendar, Event
-from playwright.sync_api import sync_playwright
 
 
 BASE_URL = "https://www.akb48.co.jp"
@@ -19,11 +23,6 @@ KEYWORDS = (
     "握手会",
     "写真会",
     "オンラインお話し会",
-    "コンサート",
-    "LIVE",
-    "ライブ",
-    "TOUR",
-    "ツアー",
 )
 
 
@@ -35,6 +34,7 @@ EXCLUDE_KEYWORDS = (
     "ラジオ",
     "公開録音",
     "公開収録",
+    "テレビ",
 )
 
 
@@ -357,114 +357,54 @@ def main():
 
     raw_items = []
 
-    json_urls = set()
+    # 公式ページの翌月ボタンが使う公開月別APIを利用する。
+    # 日付クエリ付きのページ再読み込みでは、今月が表示されてしまう。
+    cookies = http.cookiejar.CookieJar()
+    client = build_opener(HTTPCookieProcessor(cookies))
+    user_agent = "AKB48Calendar/1.0"
+    calendar_api = f"{BASE_URL}/public/api/schedule/calendar/"
 
+    # 公開ページを通常通り開き、公式サイトのCSRFセッションを得る。
+    with client.open(Request(SCHEDULE_URL, headers={"User-Agent": user_agent}), timeout=60) as response:
+        response.read()
 
-    # ======================================
-    # AKB48公式SCHEDULEを開く
-    # ======================================
+    for i in range(MONTHS_AHEAD):
+        month = add_months(this_month, i)
+        print("確認:", month.isoformat(), flush=True)
 
-    with sync_playwright() as p:
+        token = next((cookie.value for cookie in cookies if cookie.name == "XSRF-TOKEN"), None)
+        if not token:
+            raise RuntimeError("公式SCHEDULEのセッションを取得できませんでした")
 
-        browser = p.chromium.launch(
-            headless=True
+        request = Request(
+            calendar_api,
+            data=urlencode({"month": month.month, "year": month.year, "category": 0}).encode(),
+            headers={
+                "User-Agent": user_agent,
+                "Accept": "application/json, text/plain, */*",
+                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                "X-XSRF-TOKEN": unquote(token),
+                "Origin": BASE_URL,
+                "Referer": SCHEDULE_URL,
+            },
         )
+        with client.open(request, timeout=60) as response:
+            data = json.load(response)
+        items = data.get("data", {}).get("thismonth")
+        if data.get("result") != "ok" or not isinstance(items, (dict, list)):
+            raise RuntimeError(f"{month}: 月別データの取得に失敗しました")
 
+        found = []
+        collect_schedule_items(items, found)
+        # 取得した予定は要求した月のものだけを採用する。対象外の
+        # 月の予定が返った場合は、誤ったカレンダーを公開しない。
+        if any(parse_date_text(item.get("date")).replace(day=1) != month for item in found):
+            raise RuntimeError(f"{month}: 異なる月のデータが返されました")
+        raw_items.extend(found)
+        print("  対象予定:", len(found), flush=True)
 
-        page = browser.new_page(
-            locale="ja-JP",
-            timezone_id="Asia/Tokyo",
-        )
-
-
-        # ----------------------------------
-        # ページが取得したJSONを監視
-        # ----------------------------------
-
-        def handle_response(
-            response
-        ):
-
-            if response.request.resource_type not in (
-                "xhr",
-                "fetch",
-            ):
-
-                return
-
-
-            try:
-
-                data = response.json()
-
-            except Exception:
-
-                return
-
-
-            json_urls.add(
-                response.url
-            )
-
-
-            collect_schedule_items(
-                data,
-                raw_items,
-            )
-
-
-        page.on(
-            "response",
-            handle_response,
-        )
-
-
-        # ----------------------------------
-        # 今月～18か月先まで確認
-        # ----------------------------------
-
-        for i in range(
-            MONTHS_AHEAD
-        ):
-
-            month = add_months(
-                this_month,
-                i,
-            )
-
-
-            url = (
-                f"{SCHEDULE_URL}"
-                f"?date={month.isoformat()}"
-            )
-
-
-            print(
-                "確認:",
-                url,
-            )
-
-
-            page.goto(
-                url,
-                wait_until="domcontentloaded",
-                timeout=60000,
-            )
-
-
-            page.wait_for_timeout(
-                3000
-            )
-
-
-        browser.close()
-
-
-    print(
-        "SCHEDULEデータ取得先:",
-        len(json_urls),
-    )
-
+    # 全月の取得が完了するまで calendar.ics を上書きしない。
+    print("SCHEDULE取得月数:", MONTHS_AHEAD, flush=True)
 
     # ======================================
     # 重複排除
@@ -586,7 +526,7 @@ def main():
 
     cal.add(
         "x-wr-calname",
-        "AKB48 コンサート・握手会・写真会・オンラインお話し会",
+        "AKB48 握手会・写真会・オンラインお話し会",
     )
 
 
@@ -733,15 +673,10 @@ def main():
     # calendar.ics保存
     # ======================================
 
-    with open(
-        "calendar.ics",
-        "wb",
-    ) as f:
-
-        f.write(
-            cal.to_ical()
-        )
-
+    temporary = "calendar.ics.tmp"
+    with open(temporary, "wb") as f:
+        f.write(cal.to_ical())
+    os.replace(temporary, "calendar.ics")
 
     print(
         "calendar.ics作成完了:",
